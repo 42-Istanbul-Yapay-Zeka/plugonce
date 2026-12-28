@@ -50,7 +50,10 @@ def _stdio(server, timeout):
             if isinstance(message, dict) and message.get("id") == number:
                 if "error" in message:
                     raise PlugError("the server returned an error to the handshake")
-                return message.get("result", {})
+                result = message.get("result")
+                if not isinstance(result, dict):
+                    raise PlugError("the server sent an empty or malformed answer")
+                return result
 
     try:
         send(INITIALIZE)

@@ -3,6 +3,7 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import PlugError, detect, paths
 
@@ -66,8 +67,10 @@ def _value(server, where, key, raw, allowed_plain):
         name, prefix = raw[kind], raw.get("prefix", "")
         if not (isinstance(name, str) and name and isinstance(prefix, str)):
             raise PlugError(f"server '{server}': {where} '{key}' has an empty or non-text reference")
+        if detect.secret_value(name) or detect.secret_value(prefix):
+            raise PlugError(f"server '{server}': {where} '{key}': the reference itself contains a secret")
         if kind == "env" and not VARIABLE.match(name):
-            raise PlugError(f"server '{server}': {where} '{key}': '{name}' is not a variable name")
+            raise PlugError(f"server '{server}': {where} '{key}': env needs a variable name")
         if kind == "keychain":
             check_keychain_name(name)
         return Ref(kind, name, prefix)
@@ -82,6 +85,10 @@ def parse_server(name: str, raw: dict) -> Server:
     unknown = set(raw) - KEYS
     if unknown:
         raise PlugError(f"server '{name}': unknown key(s) {', '.join(sorted(unknown))}")
+    for listed in ("clients", "not_secret"):
+        value = raw.get(listed, [])
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise PlugError(f"server '{name}': {listed} must be a list of names")
     command, url = raw.get("command", ""), raw.get("url", "")
     if bool(command) == bool(url) or not isinstance(command or url, str):
         raise PlugError(f"server '{name}': set exactly one of command (local) or url (remote)")
@@ -96,6 +103,10 @@ def parse_server(name: str, raw: dict) -> Server:
     if url:
         if not url.startswith(("https://", "http://")):
             raise PlugError(f"server '{name}': url must start with https:// or http://")
+        try:
+            urlsplit(url).port
+        except ValueError:
+            raise PlugError(f"server '{name}': url is not a valid address") from None
         if "url" not in plain and detect.url_secret(url):
             raise PlugError(f"server '{name}': the url carries a credential; move it into a header reference")
     args = raw.get("args", [])

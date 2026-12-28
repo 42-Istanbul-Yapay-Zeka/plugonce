@@ -3,20 +3,28 @@ import re
 from urllib.parse import parse_qsl, urlsplit
 
 # Matched against whole name segments, so MAX_TOKENS or TOKENIZER do not trigger.
+# camelCase is split first: apiToken is read as api_Token.
 _NAME = re.compile(
     r"(^|[_\-.])(token|secret|password|passwd|pwd|pat|apikey|api[_\-]?key|access[_\-]?key|private[_\-]?key|"
-    r"client[_\-]?secret|credential|credentials|authorization|cookie|connection[_\-]?string)($|[_\-.])",
+    r"client[_\-]?secret|credential|credentials|authorization|cookie|connection[_\-]?string)($|[_\-.])|"
+    r"[_\-]key$",
     re.I,
 )
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _VALUE = re.compile(
     r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_\-]{16,}|"
+    r"\b(sk|rk)_(live|test)_[A-Za-z0-9]{16,}|"
     r"\bxox[abprs]-[A-Za-z0-9\-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_\-]{30,}|\bglpat-[A-Za-z0-9_\-]{16,}|"
     r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY|"
-    r"\b[Bb]earer\s+[A-Za-z0-9._~+/\-]{12,}|\b[a-z][a-z0-9+.\-]*://[^/\s:@$]+:[^/\s@$]+@"
+    r"\b[Bb]earer\s+[A-Za-z0-9._~+/\-]{12,}|\b[a-z][a-z0-9+.\-]{0,30}://[^/\s:@$]{0,200}:[^/\s@$]{1,500}@"
 )
-# Values that only point somewhere else are not secrets.
-_REFERENCE = re.compile(r"^(Bearer\s+|Basic\s+|token\s+)?(\$\{[^}]+\}|\$[A-Za-z_]\w*|%\w+%|\{env:\w+\})$")
+# Values that only point somewhere else are not secrets. A ${X:-default} form is not one of them.
+_REFERENCE = re.compile(
+    r"^(Bearer\s+|Basic\s+|token\s+)?(\$\{(env:|input:)?[A-Za-z_][\w.\-]{0,100}\}|\$[A-Za-z_]\w*|%\w+%|\{env:\w+\})$"
+)
 _HARMLESS = re.compile(r"^(true|false|yes|no|on|off|none|null|\d{1,6})?$", re.I)
+# Paths to key files are not keys. A bare leading slash is not enough: some keys start with one.
+_PATH = re.compile(r"^(~|\.{1,2}/|[A-Za-z]:\\|/(home|Users|etc|var|run|opt|tmp|usr|srv|mnt|private)/)")
 
 
 def is_reference(value: str) -> bool:
@@ -24,7 +32,7 @@ def is_reference(value: str) -> bool:
 
 
 def secret_name(name: str) -> bool:
-    return bool(_NAME.search(name.lstrip("-")))
+    return bool(_NAME.search(_CAMEL.sub("_", name.lstrip("-"))))
 
 
 def secret_value(value: str) -> bool:
@@ -38,16 +46,20 @@ def looks_secret(name: str, value: str) -> bool:
         return True
     if not secret_name(name) or _HARMLESS.match(value.strip()):
         return False
-    # A path to a key file is not the key.
-    return not re.match(r"^(~|\.{0,2}/|[A-Za-z]:\\)", value)
+    return not _PATH.match(value)
 
 
 def url_secret(url: str) -> bool:
-    parts = urlsplit(url)
-    if parts.password:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return secret_value(url)
+    if parts.password or secret_value(url):
         return True
-    if secret_value(url):
-        return True
+    for segment in parts.path.split("/"):  # capability URLs: a long random path segment is the key
+        if len(segment) >= 32 and re.fullmatch(r"[A-Za-z0-9_\-=]+", segment) \
+                and re.search(r"[a-z]", segment) and re.search(r"[A-Z]", segment) and re.search(r"\d", segment):
+            return True
     return any(
         (secret_name(k) or k.lower() in ("key", "sig", "signature", "auth")) and v and not is_reference(v)
         for k, v in parse_qsl(parts.query)

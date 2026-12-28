@@ -9,13 +9,42 @@ from .sync import select
 REFERENCE = re.compile(r"^(?P<prefix>Bearer |Basic |token )?\$\{(?:env:(?P<a>[A-Za-z_]\w*)|(?P<b>[A-Z_][A-Z0-9_]*))\}$")
 
 
-def _keychain_name(server, label):
-    return re.sub(r"[^A-Za-z0-9_.\-]", "-", f"{server}.{label}")[:100]
+def _keychain_name(server, label, values, value):
+    """A readable name that never collides with another value in this import."""
+    base = re.sub(r"[^A-Za-z0-9_.\-]", "-", f"{server}.{label}")[:90]
+    name, number = base, 1
+    while values.get(name, value) != value:
+        number += 1
+        name = f"{base}-{number}"
+    return name
 
 
-def convert(name: str, entry: dict) -> tuple:
+_FLAG = re.compile(r"^-{1,2}[A-Za-z][A-Za-z0-9_\-]{0,40}$")
+_HEADER = re.compile(r"^(?P<prefix>(?P<header>[A-Za-z][A-Za-z0-9\-]{0,40}):\s*(?:Bearer |Basic |token )?)(?P<value>.+)$")
+
+
+def _split_argument(args, i):
+    """(label, prefix, secret) for a sensitive argument. The label never comes from a value."""
+    arg = args[i]
+    flag, sep, value = arg.partition("=")
+    if sep and _FLAG.match(flag):
+        return flag.lstrip("-"), flag + "=", value
+    header = _HEADER.match(arg)
+    if header and "://" not in arg:
+        return header["header"], header["prefix"], header["value"]
+    if i and _FLAG.match(args[i - 1]) and not detect.secret_value(args[i - 1]):
+        return args[i - 1].lstrip("-"), "", arg
+    return f"arg{i}", "", arg
+
+
+def convert(name: str, entry: dict, client: str = "", values: dict | None = None) -> tuple:
     """(list table, {keychain name: value}) for one client entry."""
-    values = {}
+    taken, values = dict(values or {}), {}
+
+    def keep(label, value):
+        key = _keychain_name(name, label, {**taken, **values}, value)
+        values[key] = value
+        return key
 
     def convert_value(label, value):
         if not isinstance(value, str):
@@ -24,7 +53,7 @@ def convert(name: str, entry: dict) -> tuple:
         if match:
             return {"env": match["a"] or match["b"], **({"prefix": match["prefix"]} if match["prefix"] else {})}
         placeholder = "${" in value or "{env:" in value
-        if "${input:" in value or (placeholder and detect.secret_name(label)):
+        if "${input:" in value or (placeholder and (detect.secret_name(label) or detect.secret_value(value))):
             raise PlugError(f"'{label}' uses a placeholder plugonce cannot translate")
         if not detect.looks_secret(label, value):
             return value
@@ -32,10 +61,16 @@ def convert(name: str, entry: dict) -> tuple:
         scheme = re.match(r"^(Bearer |Basic |token )(.+)$", value)
         if scheme:
             prefix, value = scheme[1], scheme[2]
-        key = _keychain_name(name, label)
-        values[key] = value
-        return {"keychain": key, **({"prefix": prefix} if prefix else {})}
+        return {"keychain": keep(label, value), **({"prefix": prefix} if prefix else {})}
 
+    if entry.get("enabled") is False or entry.get("disabled") is True:
+        raise PlugError("it is switched off there; importing would switch it on elsewhere")
+    if entry.get("cwd"):
+        raise PlugError("it sets a working directory (cwd), which the list cannot express yet")
+    kind = entry.get("type")
+    if kind not in (None, "stdio", "local", "http", "streamable-http") \
+            or (client == "gemini" and "url" in entry and kind not in ("http", "streamable-http")):
+        raise PlugError("it uses the SSE or another transport plugonce does not write")
     url = entry.get("url") or entry.get("httpUrl") or entry.get("serverUrl")
     if url:
         if detect.url_secret(url):
@@ -61,11 +96,10 @@ def convert(name: str, entry: dict) -> tuple:
         if i not in hidden:
             converted.append(arg)
             continue
-        flag, sep, value = arg.partition("=")
-        label = flag if sep and flag.startswith("-") else (args[i - 1] if i else "arg")
-        key = _keychain_name(name, label.lstrip("-") or f"arg{i}")
-        values[key] = value if sep and flag.startswith("-") else arg
-        converted.append({"keychain": key, **({"prefix": flag + "="} if sep and flag.startswith("-") else {})})
+        label, prefix, value = _split_argument(args, i)
+        if "${" in value:
+            raise PlugError("an argument uses a placeholder plugonce cannot translate")
+        converted.append({"keychain": keep(label, value), **({"prefix": prefix} if prefix else {})})
     if converted:
         table["args"] = converted
     env = {k: convert_value(k, v) for k, v in entry.get("env", {}).items()}
@@ -75,6 +109,10 @@ def convert(name: str, entry: dict) -> tuple:
     if env:
         table["env"] = env
     return table, values
+
+
+# Per-client settings that have no line in the list, so other clients will not get them.
+RESTRICTIONS = ("enabled_tools", "disabled_tools", "excludeTools", "includeTools", "tools")
 
 
 def collect(only, existing: dict) -> tuple:
@@ -93,9 +131,11 @@ def collect(only, existing: dict) -> tuple:
             if name in existing:
                 continue
             try:
-                table, found = convert(name, entry)
+                # Only values of *other* servers can collide; the same server in a second client may repeat.
+                others = {k: v for k, v in values.items() if not k.startswith(f"{name}.")}
+                table, found = convert(name, entry, client.id, others)
                 serverlist.parse_server(name, table)
-            except (PlugError, AttributeError, TypeError) as exc:
+            except (PlugError, AttributeError, TypeError, ValueError) as exc:
                 reason = exc if isinstance(exc, PlugError) else "unexpected shape"
                 notes.append(f"{client.id}: skipped '{name[:64]}': {reason}")
                 continue
@@ -103,6 +143,10 @@ def collect(only, existing: dict) -> tuple:
                 if tables[name] != table or any(values.get(k) != v for k, v in found.items()):
                     notes.append(f"'{name}': {client.id} differs from {origin[name]}; keeping {origin[name]}")
                 continue
+            limits = [k for k in RESTRICTIONS if entry.get(k) not in (None, [], ["*"])]
+            if limits:
+                notes.append(f"'{name}': {client.id} limits its tools ({', '.join(limits)}); "
+                             "other clients will get all of them")
             tables[name], origin[name] = table, client.id
             values.update(found)
     return tables, values, notes

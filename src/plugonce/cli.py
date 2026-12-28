@@ -1,6 +1,7 @@
 """Command line. Nothing is written unless the user passes --write (or runs undo/secret)."""
 import argparse
 import getpass
+import os
 import sys
 from pathlib import Path
 
@@ -111,7 +112,7 @@ def cmd_apply(args, list_path):
         if held:
             print("\nleft as they are: " + ", ".join(held) + ". To replace them: "
                   + " ".join(f"--adopt {n}" for n in held))
-        problems = any(p.error or any(c.action == "conflict" for c in p.changes) for p in plans)
+        problems = any(p.error or any(c.action in ("conflict", "missing") for c in p.changes) for p in plans)
         if not args.write:
             print(f"\ndry run: nothing written. {pending} file(s) would change."
                   + (" Run again with --write." if pending else ""))
@@ -131,7 +132,7 @@ def cmd_apply(args, list_path):
 
 def cmd_undo(args, list_path):
     with store.lock():
-        restored = store.undo(args.force)
+        restored = store.undo(args.force, sync.revert_entries)
     print("restored:\n" + "\n".join(f"  {p}" for p in restored) if restored else "already as before")
     return 0
 
@@ -159,7 +160,8 @@ def cmd_doctor(args, list_path):
         print(f"  {'ok  ' if ok else 'FAIL'} {server.name}: {message}")
     plans, _ = sync.plan_all(servers, list_path.resolve(), args.client)
     for plan in plans:
-        drift = [f"{c.action} {c.name}" for c in plan.changes if c.action in ("add", "update", "remove", "conflict")]
+        drift = [f"{c.action} {c.name}" for c in plan.changes
+                 if c.action in ("add", "update", "remove", "conflict", "missing")]
         failed += bool(plan.error or drift)
         print(f"  {'FAIL' if plan.error or drift else 'ok  '} {plan.client.id}: "
               + (plan.error or (", ".join(drift) if drift else "matches the list")))
@@ -213,3 +215,9 @@ def main(argv=None) -> int:
         return 2
     except KeyboardInterrupt:
         return 130
+    except Exception as exc:  # never print a traceback that might quote file contents
+        if os.environ.get("PLUGONCE_DEBUG"):
+            raise
+        print(f"plugonce: unexpected {type(exc).__name__}; please report it (PLUGONCE_DEBUG=1 shows details)",
+              file=sys.stderr)
+        return 2

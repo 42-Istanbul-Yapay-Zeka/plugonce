@@ -65,6 +65,9 @@ def load_state() -> dict:
     try:
         state = json.loads(data)
         assert isinstance(state["clients"], dict)
+        for record in state["clients"].values():
+            assert isinstance(record["servers"], dict)
+            assert all(isinstance(r, list) and len(r) == 2 for r in record["servers"].values())
     except (ValueError, KeyError, TypeError, AssertionError):
         raise PlugError(f"{state_path()} is damaged. Restore it from backups/ or delete it "
                         f"(plugonce will then treat existing entries as hand-added).") from None
@@ -91,7 +94,7 @@ def backups_dir() -> Path:
     return paths.config_dir() / "backups"
 
 
-def commit(changes: list) -> Path:
+def commit(changes: list, notes: dict | None = None) -> Path:
     """Write [(path, expected_old_bytes, new_bytes)] as one undoable step.
 
     The manifest and every original are on disk before the first write, so an interrupted
@@ -109,7 +112,7 @@ def commit(changes: list) -> Path:
             write(folder / f"{index}.orig", old, 0o600)
         files.append({"path": str(path), "backup": f"{index}.orig" if old is not None else None,
                       "mode": mode, "before": sha(old), "after": sha(new),
-                      "own": Path(path) == state_path()})
+                      "own": Path(path) == state_path(), **(notes or {}).get(str(path), {})})
     manifest = {"status": "pending", "files": files}
 
     def save():
@@ -155,13 +158,17 @@ def latest() -> tuple | None:
         data = read(folder / "manifest.json")
         if data is None:
             continue
-        manifest = json.loads(data)
-        if manifest["status"] in ("done", "pending"):
+        try:
+            manifest = json.loads(data)
+            status = manifest["status"]
+        except (ValueError, KeyError, TypeError):
+            raise PlugError(f"{folder / 'manifest.json'} is damaged; its .orig files are still usable") from None
+        if status in ("done", "pending"):
             return folder, manifest
     return None
 
 
-def undo(force: bool = False) -> list:
+def undo(force: bool = False, revert=None) -> list:
     found = latest()
     if not found:
         raise PlugError("nothing to undo")
@@ -172,11 +179,21 @@ def undo(force: bool = False) -> list:
         current = read(path)
         if sha(current) == item["before"]:
             continue
-        if sha(current) != item["after"] and not item.get("own"):
-            edited.append(str(path))
         original = read(folder / item["backup"]) if item["backup"] else None
         if item["backup"] and sha(original) != item["before"]:
             raise PlugError(f"backup {folder / item['backup']} is missing or damaged")
+        if sha(current) != item["after"] and not item.get("own"):
+            # The client rewrote its file (Claude Code does so constantly): put back only our entries.
+            surgical = None
+            if revert and current is not None and "wrote" in item and not force:
+                try:
+                    surgical = revert(item, current, original)
+                except (PlugError, UnicodeDecodeError, KeyError):
+                    pass
+            if surgical is not None:
+                original = surgical
+            else:
+                edited.append(str(path))
         plan.append((path, original, item["mode"], current))
     if edited and not force:
         raise PlugError("changed since that apply, not overwriting: " + ", ".join(edited)

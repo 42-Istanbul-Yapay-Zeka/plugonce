@@ -57,8 +57,11 @@ Use a permanent install, not `uvx` or `pipx run`: clients have to be able to sta
 ```sh
 plugonce import --write --store-secrets   # collect what your clients already have
 plugonce apply                            # see exactly what would change
-plugonce apply --write                    # do it (add --adopt NAME to replace a hand-added entry)
+plugonce apply --write                    # do it
 ```
+
+Entries you already had that differ from the list (for example the ones still holding a plain-text key) are
+reported and left alone. Replace them with `plugonce apply --write --adopt NAME`.
 
 Starting from nothing? `plugonce init`, edit the file it prints, then `plugonce apply`.
 
@@ -95,8 +98,9 @@ Store a key with `plugonce secret set github-token` (hidden prompt).
 - JSON files keep their comments, order and formatting; only the changed entries are rewritten.
   In `config.toml` only the affected `[mcp_servers.*]` tables are rewritten. After editing, plugonce parses
   the result and refuses to save if anything else would differ.
-- Every write is backed up first. `plugonce undo` restores the last one; it will not overwrite a file you
-  changed afterwards.
+- Every write is backed up first. `plugonce undo` restores the last one. If a client rewrote its file since
+  (Claude Code does often), only the entries plugonce touched are put back; if you changed those, it stops.
+- Disabled, SSE and `cwd` entries are not imported, and a server whose keychain entry is missing is not written.
 - A server with a `{ keychain }` or `{ env }` value appears in the client as `plugonce run ...`.
   A server without one is written natively and keeps working if you uninstall plugonce.
 - `plugonce doctor` starts each server, performs the MCP handshake and reports drift between the list and
@@ -149,6 +153,8 @@ env = { AUTH_HEADER = { keychain = "example-token", prefix = "Bearer " } }
   `command` if `doctor` passes but the app cannot start a server.
 - On Windows some clients need `command = "cmd"`, `args = ["/c", "npx", ...]`.
 - Project-level config files are not managed, only user-level ones.
+- Comments inside a `[mcp_servers.*]` table that plugonce rewrites are lost.
+- Secret detection is a heuristic. Read the dry run before you write.
 
 ## Other tools, honestly
 

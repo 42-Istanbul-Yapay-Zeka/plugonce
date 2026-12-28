@@ -2,13 +2,14 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import sysconfig
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import PlugError, detect, store
+from . import PlugError, detect, secrets, store
 from .clients import CLIENTS, MANAGED, Unsupported
 
 
@@ -27,7 +28,9 @@ def launcher_command() -> list:
                             "(`uv tool install ...` or `pipx install ...`) so clients can start it.")
         command = [sys.executable, "-m", "plugonce"]
     unix = command[0].replace("\\", "/").lower()
-    if any(part in unix for part in ("/uv/archive-v", "/uv/builds-v", "/uv/cache/", "/.cache/uv/", "/pipx/.cache/")):
+    real = os.path.realpath(command[0]).replace("\\", "/").lower()
+    temporary = re.compile(r"/(archive|builds|environments)-v\d+/|/\.cache/uv/|/uv/cache/|/pipx/\.cache/")
+    if temporary.search(unix) or temporary.search(real):
         raise PlugError("plugonce is running from a temporary cache (uvx / pipx run). Clients need a "
                         "permanent install: `uv tool install ...` or `pipx install ...`.")
     return command
@@ -79,7 +82,13 @@ def plan_client(client, servers, state, list_path, adopt) -> Plan:
     plan = Plan(client, client.path())
     plan.old = store.read(plan.path)
     record = state["clients"].get(client.id, {})
-    owned = dict(record.get("servers", {})) if record.get("path") == str(plan.path) else {}
+    records = dict(record.get("servers", {})) if record.get("path") == str(plan.path) else {}
+    owned = {n: r[0] for n, r in records.items()}
+    origin = {n: r[1] for n, r in records.items()}  # which list each entry came from
+    if plan.old is not None and not os.stat(plan.path).st_mode & 0o200:
+        plan.owned = records
+        plan.error = f"{plan.path} is read-only, left untouched"
+        return plan
     try:
         text = (plan.old or b"").decode("utf-8")
     except UnicodeDecodeError:
@@ -94,6 +103,12 @@ def plan_client(client, servers, state, list_path, adopt) -> Plan:
             if server.clients is not None and client.id not in server.clients:
                 continue
             have = current.get(name)
+            missing = [r.name for r in server.refs() if r.kind == "keychain" and not server.remote
+                       and secrets.get(r.name) is None]
+            if missing:
+                plan.changes.append(Change("missing", name, note="keychain entry not set, client left as is; "
+                                           f"run `plugonce secret set {missing[0]}`"))
+                continue
             try:
                 wanted = client.render(server, launcher_command() if any(server.refs()) and not server.remote
                                        else [], list_path)
@@ -108,7 +123,7 @@ def plan_client(client, servers, state, list_path, adopt) -> Plan:
             elif fingerprint(have) == fingerprint(wanted):
                 if name not in owned:
                     plan.changes.append(Change("adopt", name, note="already identical, now managed"))
-                owned[name] = fingerprint(wanted)
+                owned[name], origin[name] = fingerprint(wanted), str(list_path)
                 continue
             elif name not in owned and name not in adopt:
                 plan.changes.append(Change("conflict", name, have, merged,
@@ -121,11 +136,13 @@ def plan_client(client, servers, state, list_path, adopt) -> Plan:
             else:
                 plan.changes.append(Change("update", name, have, merged))
             updates[name] = merged
-            owned[name] = fingerprint(wanted)
+            owned[name], origin[name] = fingerprint(wanted), str(list_path)
         for name in list(owned):
             server = servers.get(name)
             if server and (server.clients is None or client.id in server.clients):
                 continue
+            if origin[name] != str(list_path):
+                continue  # written from another list; that list decides
             have = current.get(name)
             if have is not None and fingerprint(have) == owned[name]:
                 plan.changes.append(Change("remove", name, have))
@@ -133,11 +150,12 @@ def plan_client(client, servers, state, list_path, adopt) -> Plan:
             elif have is not None:
                 plan.changes.append(Change("forget", name, note="edited by hand, kept and no longer managed"))
             del owned[name]
-        plan.owned = owned
+        plan.owned = {n: [mark, origin[n]] for n, mark in owned.items()}
         if updates:
             plan.new = (bom + client.edit(text, updates)).encode("utf-8")
     except PlugError as exc:
         plan.error = str(exc)
+        plan.owned = records
     return plan
 
 
@@ -167,12 +185,35 @@ def apply(plans, state) -> Path | None:
         return None
     if body != old_state:
         changes.append((store.state_path(), old_state, body))
-    return store.commit(changes)
+    notes = {}
+    for plan in plans:
+        if plan.writes and not plan.error:
+            wrote = {c.name: None if c.after is None else fingerprint(c.after)
+                     for c in plan.changes if c.action in ("add", "update", "remove")}
+            notes[str(plan.path)] = {"client": plan.client.id, "wrote": wrote}
+    return store.commit(changes, notes)
+
+
+def revert_entries(note: dict, current: bytes, original: bytes | None) -> bytes:
+    """Undo only the entries one apply touched, keeping whatever else changed in the file since."""
+    client = CLIENTS[note["client"]]
+    text = current.decode("utf-8")
+    bom = "\ufeff" if text.startswith("\ufeff") else ""
+    text = text.removeprefix("\ufeff")
+    now = client.entries(client.parse(text))
+    before = client.entries(client.parse(original.decode("utf-8-sig"))) if original else {}
+    updates = {}
+    for name, mark in note["wrote"].items():
+        have = now.get(name)
+        if (mark is None) != (have is None) or (have is not None and fingerprint(have) != mark):
+            raise PlugError(f"'{name}' was changed after that apply")
+        updates[name] = before.get(name)
+    return (bom + client.edit(text, updates)).encode("utf-8")
 
 
 def describe(change: Change) -> list:
     """Diff lines for one entry. Only this entry is shown, with sensitive values masked."""
-    mark = {"add": "+", "update": "~", "remove": "-", "adopt": "=", "conflict": "!", "skip": "?", "forget": "="}
+    mark = {"missing": "!", "add": "+", "update": "~", "remove": "-", "adopt": "=", "conflict": "!", "skip": "?", "forget": "="}
     lines = [f"  {mark[change.action]} {change.name}  ({change.action}{': ' + change.note if change.note else ''})"]
     if change.action in ("add", "update", "remove"):
         before = detect.mask(change.before) if change.before else {}

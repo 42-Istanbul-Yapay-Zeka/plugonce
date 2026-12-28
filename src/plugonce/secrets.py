@@ -27,6 +27,8 @@ class MacKeychain:
     def set(self, name, value):
         quoted = value.replace("\\", "\\\\").replace('"', '\\"')
         line = f'add-generic-password -U -s {SERVICE} -a {name} -w "{quoted}"\n'
+        if len(line) > 4000:  # `security -i` silently cuts longer lines, which would store half a key
+            raise PlugError("too long for the macOS Keychain tool (about 3900 characters); use { env = .. }")
         subprocess.run(["/usr/bin/security", "-i"], input=line, capture_output=True, text=True)
         if self.get(name) != value:
             raise PlugError("the macOS Keychain did not accept the value (is it locked?)")
