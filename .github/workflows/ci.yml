@@ -24,6 +24,7 @@ jobs:
         run: |
           python -m pip install .
           export HOME="$(mktemp -d)" PLUGONCE_TEST=1
+          unset XDG_CONFIG_HOME  # Linux runners set it to the real home
           if [ "$RUNNER_OS" = "Windows" ]; then
             export USERPROFILE="$(cygpath -w "$HOME")"
             export APPDATA="$USERPROFILE\\AppData\\Roaming" LOCALAPPDATA="$USERPROFILE\\AppData\\Local"
