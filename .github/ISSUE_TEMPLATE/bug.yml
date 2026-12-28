@@ -1,0 +1,23 @@
+name: Bug report
+description: Something did not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove keys, tokens, user names and private server names before pasting anything.
+  - type: input
+    id: environment
+    attributes:
+      label: OS, plugonce version, client and client version
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you ran and what happened
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected

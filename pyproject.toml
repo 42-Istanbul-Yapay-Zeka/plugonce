@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "plugonce"
+version = "0.1.0"
+description = "Add an MCP server once, use it in every AI client, and keep API keys out of their config files."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+authors = [{ name = "42 İstanbul Yapay Zekâ Kulübü contributors" }]
+keywords = ["mcp", "model-context-protocol", "claude-code", "codex", "gemini-cli", "cursor", "keychain"]
+
+[project.scripts]
+plugonce = "plugonce.cli:main"
+
+[project.urls]
+Source = "https://github.com/42-Istanbul-Yapay-Zeka/plugonce"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/plugonce"]

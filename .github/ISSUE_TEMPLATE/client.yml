@@ -1,0 +1,20 @@
+name: New or broken client
+description: Ask for a client, or report that a client changed its config format
+labels: [client]
+body:
+  - type: input
+    id: client
+    attributes:
+      label: Client and version
+    validations:
+      required: true
+  - type: input
+    id: docs
+    attributes:
+      label: Link to its official MCP configuration documentation
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
