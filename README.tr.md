@@ -19,6 +19,8 @@ Codex CLI  ~/.codex/config.toml
       + command: "~/.local/bin/plugonce"
       + args: ["run", "--list", "~/.config/plugonce/servers.toml", "github"]
   ...
+left as they are: github. To replace them: --adopt github
+
 dry run: nothing written. 2 file(s) would change. Run again with --write.
 ```
 

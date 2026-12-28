@@ -25,6 +25,8 @@ Codex CLI  ~/.codex/config.toml
       + args: ["run", "--list", "~/.config/plugonce/servers.toml", "github"]
   + memory  (add)
       ...
+left as they are: github. To replace them: --adopt github
+
 dry run: nothing written. 2 file(s) would change. Run again with --write.
 
 $ plugonce apply --write --adopt github
@@ -34,8 +36,9 @@ Claude Code  ~/.claude.json
       + command: "~/.local/bin/plugonce"
       - env: {"GITHUB_PERSONAL_ACCESS_TOKEN": "****"}
       ...
-wrote 3 file(s). Backup: ~/.config/plugonce/backups/20261228-214500-113837
+wrote 3 file(s). Backup: ~/.config/plugonce/backups/20261228-215109-746877
 Undo with: plugonce undo. Restart the clients to load the change.
+The backup still holds the old plain-text value. Run `plugonce backups --purge` when you no longer need to undo, and consider rotating that key.
 ```
 
 <sub>Real output, shortened where you see `...`, captured in a throw-away home directory with a made-up token.</sub>
